@@ -798,7 +798,10 @@ public class TextureDump {
             }
             if (!ok || r.in.isEmpty()) continue;
             Object[] outs = (Object[]) gc.getField("mOutputs").get(g);
-            int[] chances = (int[]) gc.getField("mChances").get(g);
+            // 2.9 renamed mChances to mOutputChances
+            int[] chances;
+            try { chances = (int[]) gc.getField("mOutputChances").get(g); }
+            catch (NoSuchFieldException e) { chances = (int[]) gc.getField("mChances").get(g); }
             for (int i = 0; outs != null && i < outs.length; i++) {
               if (outs[i] == null) continue;
               String k = key(outs[i], nameOf, itemRegistry);

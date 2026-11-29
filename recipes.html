@@ -186,7 +186,11 @@ const icons = { size: 16, columns: 128, cells: {}, version: "" };
 const isFluid = k => k.startsWith("fluid:");
 const name = k => names[k] || k;
 const fmt = n => (+n.toFixed(2)).toLocaleString();
-const amount = (k, n) => isFluid(k) ? `${fmt(n)} mB` : `${fmt(n)}`;
+// items past a stack also say how many stacks: 360 -> "360 (5×64 + 40)". stacks of 64, what most things stack to
+const stacks = n => { const s = Math.floor(n / 64), r = n - s * 64; return s ? ` (${s}×64${r ? " + " + fmt(r) : ""})` : ""; };
+const amount = (k, n) => isFluid(k) ? `${fmt(n)} mB` : `${fmt(n)}${n > 64 && Number.isInteger(n) ? stacks(n) : ""}`;
+// in a grid slot or a short label: just the number
+const count = (k, n) => isFluid(k) ? `${fmt(n)} mB` : `${fmt(n)}`;
 const circuitOf = k => { const m = /^gregtech:gt\.integrated_circuit:(\d+)$/.exec(k || ""); return m ? +m[1] : null; };
 function learn(r) {
   Object.assign(names, r.names || {});
@@ -291,7 +295,7 @@ function drawRecipe(r, ins, scale = 1) {
   const words = el("div", "words");
   const word = (k, n, o = {}) => {
     const w = el("span", "w" + (o.missing ? " missing" : "") + (o.kept || n === 0 ? " kept" : ""));
-    if (n) w.append(el("span", "amt", amount(k, n) + (isFluid(k) ? " " : "× ")));
+    if (n) w.append(el("span", "amt", count(k, n) + (isFluid(k) ? " " : "× ")));
     const b = el("button", null, name(k));
     b.addEventListener("click", () => open(k));
     w.append(b);
@@ -434,7 +438,7 @@ function optimizedHowTo(r) {
     card.append(el("div", "muted", "Gather before starting"));
     for (const [k, n] of gather.sort((a, b) => name(a[0]).localeCompare(name(b[0])))) {
       const row = el("div", "need"), t = el("div", "t");
-      t.append(el("div", "nm", name(k)), el("div", "ct short", amount(k, n)));
+      t.append(el("div", "nm", name(k)), el("div", "ct short", count(k, n)));
       row.append(slot(k, 0), t);
       grid.append(row);
     }
