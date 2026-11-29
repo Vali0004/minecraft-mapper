@@ -1704,7 +1704,33 @@ bool foods_load(const filesystem::path &dir, FoodNamer n) {
         recipes.push_back(move(rc));
       }
     }
-    // a cake is eaten placed: Spice of Life counts the block, recipes make the item that places it
+    // a cake is eaten placed: Spice of Life counts the block, recipes make the item that places it. the dump
+    // names that item when the item holds its block, Pam's HarvestCraft's don't (a static reference), so else:
+    // a food nothing makes, and a made item from the same mod with the same name, spaces and case aside
+    // ("Cheesecake" places "Cheese Cake")
+    {
+      auto norm = [](const string &n) {
+        string o;
+        for (char c : n)
+          if (!isspace((unsigned char)c)) o += tolower((unsigned char)c);
+        return o;
+      };
+      set<string> linked;
+      for (auto &[block, item] : placed) linked.insert(block);
+      set<int> made;
+      for (auto &rc : recipes)
+        for (auto &o : rc.out) made.insert(o.key);
+      map<pair<string, string>, int> by_name;  // (mod, name) -> a made item
+      for (int k : made)
+        if (!foods.count(k) && keys[k].compare(0, 6, "fluid:") != 0)
+          if (string n = norm(namer(keys[k])); !n.empty())
+            by_name.emplace(pair{keys[k].substr(0, keys[k].find(':')), n}, k);
+      for (auto &[k, f] : foods) {
+        if (made.count(k) || linked.count(keys[k])) continue;
+        auto it = by_name.find({keys[k].substr(0, keys[k].find(':')), norm(f.name)});
+        if (it != by_name.end()) placed.push_back({keys[k], keys[it->second]});
+      }
+    }
     for (auto &[block, item] : placed)
       recipes.push_back({type_of("place"), 0, 0, 0, 0, {{1, {intern(item)}}}, {{intern(block), 1, 10000}}});
     // a bucket fills from any water source, no recipe has that
