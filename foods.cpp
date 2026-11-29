@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <ctime>
 #include <mutex>
+#include <thread>
+#include <atomic>
+#include <cstdarg>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -109,6 +112,26 @@ vector<vector<int>> keys_of_name;
 vector<string> search_names;     // key -> lowercase display name, built on the first search
 
 mutex state_lock;
+mutex metrics_lock;
+string metrics_text;  // prometheus lines from the last foods_state_json
+void fmt(string &out, const char *f, ...) __attribute__((format(printf, 2, 3)));
+void fmt(string &out, const char *f, ...) {
+  char line[1024];
+  va_list ap;
+  va_start(ap, f);
+  vsnprintf(line, sizeof(line), f, ap);
+  va_end(ap);
+  out += line;
+}
+string prom_esc(const string &v) {
+  string o;
+  for (char c : v) {
+    if (c == '\\' || c == '"') o += '\\';
+    if (c == '\n') { o += "\\n"; continue; }
+    o += c;
+  }
+  return o;
+}
 map<string, pair<uint64_t, shared_ptr<struct Solved>>> solve_cache;  // group -> (generation, solve)
 FoodSnapshot snapshot;
 uint64_t generation = 0, cached_generation = ~0ull;
@@ -1941,7 +1964,53 @@ string foods_state_json() {
       if (!key_index.count(e)) jn[e] = namer(e);
   cached = out.dump();
   cached_generation = generation;
+  // prometheus: per player, the foods they could make now but haven't eaten, and how many steps each is
+  string m;
+  m += "# HELP foods_craftable Foods a team (or a player in no team) can make right now from what it holds\n# TYPE foods_craftable gauge\n";
+  for (auto &[name, g] : out["groups"].items()) fmt(m, "foods_craftable{group=\"%s\"} %zu\n", prom_esc(name).c_str(), g["craftable"].size());
+  string next = "# HELP foods_craftable_not_eaten Foods a player could make right now and hasn't eaten yet\n# TYPE foods_craftable_not_eaten gauge\n";
+  string steps = "# HELP foods_next_steps Steps to make a food a player hasn't eaten but could make now (0: one's already held)\n# TYPE foods_next_steps gauge\n";
+  for (auto &p : out["players"]) {
+    string pl = prom_esc(p["name"].get<string>()), tm = prom_esc(p["team"].get<string>());
+    set<string> eaten(p["eaten"].begin(), p["eaten"].end());
+    auto g = out["groups"].find(p["group"].get<string>());
+    size_t n = 0;
+    if (g != out["groups"].end())
+      for (auto &[k, st] : (*g)["craftable"].items()) {
+        if (eaten.count(k)) continue;
+        n++;
+        auto &f = out["foods"][k];
+        fmt(steps, "foods_next_steps{player=\"%s\",team=\"%s\",food=\"%s\",hunger=\"%d\"} %d\n", pl.c_str(), tm.c_str(),
+            prom_esc(f["name"].get<string>()).c_str(), f["hunger"].get<int>(), st.get<int>());
+      }
+    fmt(next, "foods_craftable_not_eaten{player=\"%s\",team=\"%s\"} %zu\n", pl.c_str(), tm.c_str(), n);
+  }
+  {
+    lock_guard<mutex> ml(metrics_lock);
+    metrics_text = m + next + steps;
+  }
   return cached;
+}
+
+string foods_metrics() {
+  // the solve takes seconds: refresh it off the scrape, at most once a minute, and report the last one
+  static atomic<bool> running{false};
+  static atomic<time_t> last{0};
+  time_t now = time(nullptr);
+  bool stale;
+  {
+    lock_guard<mutex> l(state_lock);
+    stale = loaded && cached_generation != generation;
+  }
+  if (stale && now - last >= 60 && !running.exchange(true)) {
+    last = now;
+    thread([] {
+      foods_state_json();
+      running = false;
+    }).detach();
+  }
+  lock_guard<mutex> ml(metrics_lock);
+  return metrics_text;
 }
 
 string recipes_search_json(const string &query) {

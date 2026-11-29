@@ -48,6 +48,9 @@ size_t foods_total();
 void foods_update(FoodSnapshot s);
 // the page's data, solved for the latest snapshot (cached until the next one)
 std::string foods_state_json();
+// prometheus lines from the last solve (foods_craftable, foods_craftable_not_eaten, foods_next_steps), refreshing it
+// in the background when the snapshot changed
+std::string foods_metrics();
 extern const char foods_html[];
 
 // the recipe search page: items matching a name, every recipe making one, and a group's thriftiest route to it

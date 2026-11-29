@@ -1509,6 +1509,7 @@ void collect_containers(const path savepath, string &out) {
       fmt(out, "# HELP foods_known_total Foods in the modpack, by AppleCore\n# TYPE foods_known_total gauge\nfoods_known_total %zu\n", foods_total());
       fs.players = move(food_players);
       foods_update(move(fs));
+      out += foods_metrics();
     }
     out += "# HELP player_inventory_nbt_bytes Serialized size of a player's inventory, ender chest or Galacticraft slots, each is one packet to the client\n# TYPE player_inventory_nbt_bytes gauge\n";
     for (auto &[k, b] : inventory_bytes)
