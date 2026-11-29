@@ -139,7 +139,7 @@ int type_of(const string &t) {
   for (int i = 0; i < (int)types.size(); i++)
     if (types[i] == t) return i;
   types.push_back(t);
-  type_free.push_back(t == "crafting" || t == "smelting" || t == "fill");
+  type_free.push_back(t == "crafting" || t == "smelting" || t == "fill" || t == "place");
   return types.size() - 1;
 }
 
@@ -1646,8 +1646,11 @@ bool foods_load(const filesystem::path &dir, FoodNamer n) {
   namer = n;
   try {
     json f = json::parse(readFile(dir / "foods.json"));
-    for (auto &[key, v] : f.items())
+    vector<pair<string, string>> placed;  // a block food (cake) and the item placing it
+    for (auto &[key, v] : f.items()) {
       foods[intern(key)] = Food{v["name"].get<string>(), v["hunger"].get<int>(), v["saturation"].get<double>()};
+      if (v.contains("placed_by")) placed.push_back({key, v["placed_by"].get<string>()});
+    }
     {
       // the unfiltered set when there is one, so the recipe search finds everything (the solve doesn't mind)
       filesystem::path file = exists(dir / "all_recipes.json") ? dir / "all_recipes.json" : dir / "recipes.json";
@@ -1678,6 +1681,9 @@ bool foods_load(const filesystem::path &dir, FoodNamer n) {
         recipes.push_back(move(rc));
       }
     }
+    // a cake is eaten placed: Spice of Life counts the block, recipes make the item that places it
+    for (auto &[block, item] : placed)
+      recipes.push_back({type_of("place"), 0, 0, 0, 0, {{1, {intern(item)}}}, {{intern(block), 1, 10000}}});
     // a bucket fills from any water source, no recipe has that
     if (key_index.count("minecraft:water_bucket:0"))
       recipes.push_back({type_of("fill"), 0, 0, 0, 0, {{1, {intern("minecraft:bucket:0")}}}, {{intern("minecraft:water_bucket:0"), 1, 10000}}});
@@ -1844,7 +1850,7 @@ bool foods_load(const filesystem::path &dir, FoodNamer n) {
       plannable[r] = false;
       continue;
     }
-    if (types[recipes[r].type] == "gt.recipe.fluidcanner") continue;
+    if (types[recipes[r].type] == "gt.recipe.fluidcanner" || types[recipes[r].type] == "place") continue;
     bool takes = false, gives = false;
     for (auto &slot : recipes[r].in)
       if (slot.count > 0 && !slot.alts.empty() && !vanilla_material(slot.alts[0])) {

@@ -202,6 +202,7 @@ function machine(r) {
   if (r.t === "crafting") return "Crafting table";
   if (r.t === "smelting") return "Furnace";
   if (r.t === "fill") return "Fill at water";
+  if (r.t === "place") return "Place it, then eat it";
   let m = r.t.replace(/^gt\.recipe\./, "").replace(/^gtpp?\.recipe\./, "").replace(/[._]/g, " ");
   return m.charAt(0).toUpperCase() + m.slice(1);
 }

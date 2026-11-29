@@ -670,6 +670,28 @@ public class TextureDump {
     }
     StringBuilder foods = new StringBuilder("{\n");
     java.util.Set<String> foodKeys = new java.util.LinkedHashSet<>();
+    // a food that's a block (cakes) is eaten placed, Spice of Life counts the block, recipes make the item that
+    // places it (a reed-like item holding the block in a field). block name -> that item's key
+    Map<String, String> placer = new HashMap<>();
+    Class<?> blockClass = Class.forName("net.minecraft.block.Block");
+    Object blockRegistry;
+    try { blockRegistry = blockClass.getField("field_149771_c").get(null); }
+    catch (NoSuchFieldException e) { blockRegistry = blockClass.getField("blockRegistry").get(null); }
+    Method blockName = method(blockRegistry.getClass(), "func_148750_c", "getNameForObject", Object.class);
+    for (Object stack : allStacks) {
+      try {
+        Object item = call(stack, "func_77973_b", "getItem");
+        if (item == null || blockClass.isInstance(item)) continue;
+        for (Class<?> c = item.getClass(); c != null && c != Object.class; c = c.getSuperclass())
+          for (java.lang.reflect.Field f : c.getDeclaredFields()) {
+            if (java.lang.reflect.Modifier.isStatic(f.getModifiers()) || !blockClass.isAssignableFrom(f.getType())) continue;
+            f.setAccessible(true);
+            Object b = f.get(item);
+            if (b != null) placer.putIfAbsent(blockName.invoke(blockRegistry, b) + "", key(stack, nameOf, itemRegistry));
+          }
+      } catch (Throwable t) {}
+    }
+    List<String> placedBy = new ArrayList<>();
     for (Object stack : allStacks) {
       try {
         if (!(Boolean) isFood.invoke(accessor, stack)) continue;
@@ -681,7 +703,10 @@ public class TextureDump {
         String display = (String) call(stack, "func_82833_r", "getDisplayName");
         if (foodKeys.size() > 1) foods.append(",\n");
         foods.append("  \"").append(escape(k)).append("\":{\"name\":\"").append(escape(display)).append("\",\"hunger\":").append(hunger)
-             .append(",\"saturation\":").append(sat).append("}");
+             .append(",\"saturation\":").append(sat);
+        String by = placer.get(k.substring(0, k.lastIndexOf(':')));
+        if (by != null && !by.equals(k)) { foods.append(",\"placed_by\":\"").append(escape(by)).append("\""); placedBy.add(by); }
+        foods.append("}");
       } catch (Throwable t) {}
     }
     foods.append("\n}\n");
@@ -930,6 +955,7 @@ public class TextureDump {
         int c = o.lastIndexOf(':');
         if (!o.startsWith("fluid:")) byOut.computeIfAbsent(o.substring(0, c) + ":32767", x -> new ArrayList<>()).add(r);
       }
+    foodKeys.addAll(placedBy);
     java.util.Set<String> need = new java.util.HashSet<>(foodKeys);
     java.util.Set<Recipe> keep = new java.util.LinkedHashSet<>();
     java.util.ArrayDeque<String> work = new java.util.ArrayDeque<>(foodKeys);
