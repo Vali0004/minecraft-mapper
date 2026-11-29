@@ -119,6 +119,10 @@ details.all > summary { cursor: pointer; font-weight: 600; padding: 4px 0; }
 .tree ul { list-style: none; margin: 6px 0 0; padding-left: 18px; border-left: 1px solid var(--line); }
 .tree li { margin: 4px 0; font-size: 14px; }
 .via { color: var(--muted); font-size: 12px; }
+.convsteps { margin: 6px 0 0; padding-left: 18px; display: grid; gap: 4px; }
+.convsteps li { overflow-wrap: anywhere; }
+.convsteps .chip { margin-left: 6px; }
+.convert .results { max-height: none; }
 .hint { background: var(--held-soft); border-color: transparent; color: var(--text); font-size: 14px; overflow-wrap: anywhere; }
 /* a recipe in words, under its picture */
 .words { margin-top: 8px; font-size: 13px; line-height: 1.6; color: var(--muted); }
@@ -721,6 +725,86 @@ function altCard(p, key, best) {
 }
 
 // one item: how to make it, then every recipe making it
+// "I have X, what's the most of this it can become?": pick X, see the routes, best first
+function convertBox(to) {
+  const box = el("details", "all convert"), sum = el("summary", null, "Make it from something you have");
+  box.append(sum);
+  const row = el("div", "bar"), input = el("input");
+  input.type = "search"; input.placeholder = "What you have, e.g. Raw Magnetite Ore"; input.autocomplete = "off";
+  row.append(input);
+  const picks = el("div", "results"), out = el("div");
+  box.append(row, picks, out);
+  let t = 0, n = 0;
+  input.addEventListener("input", () => {
+    clearTimeout(t);
+    t = setTimeout(async () => {
+      const q = input.value.trim(), mine = ++n;
+      if (!q) { picks.replaceChildren(); return; }
+      const r = await (await fetch("search.json?q=" + encodeURIComponent(q))).json();
+      if (mine !== n) return;
+      learn(r);
+      picks.replaceChildren(...(r.results || []).slice(0, 8).map(x => {
+        names[x.key] = x.name;
+        const b = el("button");
+        b.append(icon(x.key, "sm"), el("span", "n", x.name));
+        b.addEventListener("click", () => { input.value = x.name; picks.replaceChildren(); convert(x.key, to, out); });
+        return b;
+      }));
+    }, 180);
+  });
+  return box;
+}
+
+async function convert(from, to, out) {
+  out.replaceChildren(el("p", "muted", "Working it out…"));
+  const r = await (await fetch(`convert.json?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&group=${encodeURIComponent($("group").value)}${banned.size ? "&ban=" + [...banned].join(",") : ""}`)).json();
+  if (r.error) { out.replaceChildren(el("p", "muted", r.error)); return; }
+  learn(r);
+  // what a route makes in all (its leaves that are the target) and what else it takes along the way
+  const made = n => (n.key === to && !n.recipe ? n.qty : 0) + (n.next || []).reduce((a, c) => a + made(c), 0);
+  const sides = (n, acc = new Map()) => {
+    for (const [k, q, kept] of n.side || []) if (!kept) acc.set(k, (acc.get(k) || 0) + q);
+    for (const c of n.next || []) sides(c, acc);
+    return acc;
+  };
+  const stepList = n => {
+    const ul = el("ul", "convsteps");
+    (function add(n) {
+      if (!n.recipe) return;
+      const rc = r.recipes[n.recipe], li = el("li");
+      li.append(itemLink(n.key), ` ${amount(n.key, +n.qty.toPrecision(3))} → ${rc.machine || (rc.t === "smelting" ? "Furnace" : rc.t === "crafting" ? "Crafting table" : rc.t)}`);
+      const also = (n.side || []).filter(([, q, kept]) => !kept);
+      const tools = (n.side || []).filter(([, , kept]) => kept);
+      if (also.length) li.append(el("span", "muted", " with " + also.map(([k, q]) => `${amount(k, +q.toPrecision(3))} ${name(k)}`).join(", ")));
+      if (tools.length) li.append(el("span", "muted", " (" + tools.map(([k]) => name(k)).join(", ") + ", kept)"));
+      if (rc.eut > 0) li.append(el("span", "chip", `${TIERS[rc.tier] || rc.tier} · ${rc.eut} EU/t`));
+      ul.append(li);
+      for (const c of n.next || []) add(c);
+    })(n);
+    return ul;
+  };
+  const section = (title, routes, note) => {
+    const wrap = el("div");
+    wrap.append(el("h3", null, title));
+    if (!routes.length) { wrap.append(el("p", "muted", note)); return wrap; }
+    routes.forEach((rt, i) => {
+      const card = el("div", "step"), head = el("div", "head");
+      const m = made(rt.route), also = [...sides(rt.route)];
+      head.append(el("span", "num", i + 1), el("span", "what", `${amount(to, +m.toPrecision(3))} ${name(to)} from 1 ${name(from)}`));
+      if (i === 0) head.append(el("span", "chip pick", "most"));
+      card.append(head);
+      if (also.length) card.append(el("p", "muted", "Also uses " + also.map(([k, q]) => `${amount(k, +q.toPrecision(3))} ${name(k)}`).join(", ")));
+      card.append(stepList(rt.route));
+      wrap.append(card);
+    });
+    return wrap;
+  };
+  out.replaceChildren(
+    section("With your machines", r.yours || [], "None of your team's machines can turn it into this."),
+    section("With any machine", r.any || [], "Nothing in the pack turns it into this (counting only recipes that don't take something else that could become it)."),
+    el("p", "muted", "Routes are ranked by how much they make, less what their other ingredients are worth. Each step follows its main product, small byproducts are left out. Amounts are averages where outputs have a chance."));
+}
+
 async function open(key, push = true) {
   if (key !== current) { forced = null; planQty = null; }
   current = key;
@@ -766,6 +850,7 @@ function render(r, key, qty) {
   });
   if (r.route.nodes[key]?.length >= 3) parts.push(qrow);
   parts.push(body);
+  parts.push(convertBox(key));
 
   if (r.producers_total) {
     const all = el("details", "all"), sum = el("summary", null, `Every recipe making it (${r.producers_total})`);

@@ -104,6 +104,8 @@ vector<string> recipe_sig;
 // destroys what took several things to make). turning a material from one form into another is fine (melting
 // an ingot, macerating a rod), and so is emptying a container (a cell, can, capsule in the fluid canner)
 vector<bool> plannable;
+// per key: put together from different things (a motor, a circuit, a machine), see is_assembled in foods_load
+vector<bool> assembled_key;
 // per recipe type: the GT machines that run it, as items (key, tier, multiblock), so a plan can build one
 struct MachineItem { int key, tier; bool multi; };
 vector<vector<MachineItem>> machine_items;
@@ -1913,6 +1915,8 @@ bool foods_load(const filesystem::path &dir, FoodNamer n) {
       if (keys[o.key].compare(0, 6, "fluid:") != 0 && !vanilla_material(o.key)) gives |= is_assembled(o.key);
     plannable[r] = gives;
   }
+  assembled_key.assign(keys.size(), false);
+  for (int k = 0; k < (int)keys.size(); k++) assembled_key[k] = is_assembled(k);
   circuit_key.assign(keys.size(), false);
   if (auto c = name_index.find("gregtech:gt.integrated_circuit"); c != name_index.end())
     for (int k = 0; k < (int)keys.size(); k++) circuit_key[k] = name_of[k] == c->second;
@@ -2124,6 +2128,225 @@ bool can_make_more(const Solved &s, int target) {
     return ok;
   };
   return make(target);
+}
+
+// from -> to: the most of `to` one of `from` (one mB of a fluid) can become, following up to CONVERT_DEPTH recipes
+// that take it in (side ingredients are listed, not counted against it). per first recipe the best way on, so
+// a plain furnace shows next to the macerator route. done twice: any machine, and only the group's machines
+constexpr int CONVERT_DEPTH = 10;
+string recipes_convert_json(const string &from, const string &to, const string &group, const set<string> &banned_sigs) {
+  set<int> banned;
+  if (!banned_sigs.empty())
+    for (int r = 0; r < (int)recipes.size(); r++)
+      if (banned_sigs.count(recipe_sig[r])) banned.insert(r);
+  lock_guard<mutex> l(state_lock);
+  auto fi = key_index.find(from), ti = key_index.find(to);
+  if (!loaded || fi == key_index.end() || ti == key_index.end()) return "{\"error\":\"unknown item\"}";
+  int src = fi->second, dst = ti->second;
+  shared_ptr<Solved> now = solved(group, false, banned), buildable = solved(group, true, banned);
+  size_t K = keys.size();
+  // wildcard ("any damage") key of each item, so a recipe taking any damage takes this one
+  vector<int> wild_of(K, -1);
+  map<int, int> wild_by_name;
+  for (size_t k = 0; k < K; k++)
+    if (wild[k]) wild_by_name[name_of[k]] = k;
+  for (size_t k = 0; k < K; k++)
+    if (name_of[k] >= 0)
+      if (auto w = wild_by_name.find(name_of[k]); w != wild_by_name.end() && w->second != (int)k) wild_of[k] = w->second;
+  set<int> named{src, dst};
+  json out = {{"from", from}, {"to", to}};
+
+  for (int pass = 0; pass < 2; pass++) {
+    bool mine = pass == 1;
+    auto ok = [&](int r) {
+      if (!plannable[r] || banned.count(r)) return false;
+      // something assembled going in and only materials coming out is recycling (a compass or a machine in the
+      // arc furnace for its iron), not a way to make anything. wire into cable is fine
+      bool takes_assembled = false, gives_assembled = false;
+      for (auto &slot : recipes[r].in)
+        if (slot.count > 0)
+          for (int a : slot.alts) takes_assembled |= assembled_key[a];
+      for (auto &o : recipes[r].out) gives_assembled |= assembled_key[o.key];
+      if (takes_assembled && !gives_assembled) return false;
+      return !mine || (allowed(*now, r) && machine_ok(*now, recipes[r]));
+    };
+    // best[d][k]: the most `to` one k makes in at most d recipes, pick[d][k]: the recipe for it
+    vector<vector<float>> best(CONVERT_DEPTH + 1, vector<float>(K, 0));
+    vector<vector<int>> pick(CONVERT_DEPTH + 1, vector<int>(K, -1));
+    best[0][dst] = 1;
+    auto value = [&](int d, int k) {
+      float v = best[d][k];
+      if (wild_of[k] >= 0) v = max(v, best[d][wild_of[k]]);
+      return v;
+    };
+    // what one run of r gives, in `to`, with depth d left, less its other ingredients at what they cost the group
+    // to make from its holdings, in `to`'s worth (water is free, a circuit or mold isn't used up, rhodium chloride
+    // is dear). an ingredient the group can't get at all rules the recipe out. skip: the thing being converted
+    const Solved &price = *(mine ? now : buildable);
+    vector<float> judge;  // the last go's values, see the rounds below
+    double unit = price.cost[dst] > 1e-9 && price.cost[dst] < INFINITY ? price.cost[dst] : 1;
+    // a slot taking k (or any damage of it). a crafting grid has a slot per cell, 9 tiny piles are 9 slots
+    auto holds = [&](const Slot &slot, int k) {
+      for (int a : slot.alts)
+        if (a == k || (wild_of[k] >= 0 && a == wild_of[k])) return true;
+      return false;
+    };
+    // how many of k one run takes, over all its slots
+    auto takes = [&](int r, int k) {
+      int n = 0;
+      for (auto &slot : recipes[r].in)
+        if (slot.count > 0 && holds(slot, k)) n += slot.count;
+      return n;
+    };
+    auto run_value = [&](int r, int d, int skip = -1) {
+      double side = 0;
+      for (int i = 0; i < (int)recipes[r].in.size(); i++) {
+        auto &slot = recipes[r].in[i];
+        if ((skip >= 0 && holds(slot, skip)) || slot.count <= 0 || slot.alts.empty()) continue;
+        double cheapest = INFINITY;
+        // what's held but can't be made counts as nothing used up in a plan, but here it's spent: priced at what
+        // getting more would cost (with machines built), else held malachite feeds a carbon dioxide loop forever
+        // and never less than what it could become itself: 50 iron dust beside a pinch of coal is 50 iron spent
+        for (int a : slot.alts)
+          cheapest = min(cheapest, price.free[a] ? 0.0
+                                   : price.cost[a] == INFINITY ? INFINITY
+                                   : max(max(price.cost[a], buildable->cost[a]) / unit,
+                                         max((double)value(d, a), judge.empty() ? 0.0 : (double)judge[a])));
+        if (cheapest == INFINITY) return -1.0;
+        side += slot.count * cheapest;
+      }
+      // its one best output carries on (and the target where it comes out directly): following every byproduct
+      // too lets them loop (empty cells and oxygen out of one step into the next)
+      double v = 0, direct = 0;
+      for (auto &o : recipes[r].out) {
+        double x = (double)o.amount * o.chance / 10000 * value(d, o.key);
+        if (o.key == dst) direct += x;
+        else v = max(v, x);
+      }
+      return v + direct - side;
+    };
+    // side ingredients are priced at least at what they become, known only once the table's done: done again
+    // with the last go's values until they settle, so copper wire beside rubber isn't a free cable
+    for (int round = 0; round < 4; round++) {
+    if (round > 0) {
+      vector<float> &last = best[CONVERT_DEPTH];
+      bool moved = judge.empty();
+      for (size_t k = 0; k < K && !moved; k++) moved = fabs(last[k] - judge[k]) > 1e-3f * max(1.f, judge[k]);
+      if (!moved) break;
+      judge = last;
+      for (int d = 0; d <= CONVERT_DEPTH; d++) fill(best[d].begin(), best[d].end(), 0.f), fill(pick[d].begin(), pick[d].end(), -1);
+      best[0][dst] = 1;
+    }
+    for (int d = 1; d <= CONVERT_DEPTH; d++) {
+      best[d] = best[d - 1];
+      pick[d] = pick[d - 1];
+      bool changed = false;
+      for (int r = 0; r < (int)recipes.size(); r++) {
+        const Recipe &rc = recipes[r];
+        if (rc.out.empty() || !ok(r)) continue;
+        bool any = false;
+        for (auto &o : rc.out) any |= value(d - 1, o.key) > 0;
+        if (!any) continue;
+        for (int i = 0; i < (int)rc.in.size(); i++) {
+          auto &slot = rc.in[i];
+          if (slot.count <= 0) continue;
+          for (int a : slot.alts) {
+            // a catalyst: it comes back out
+            bool back = false;
+            for (auto &o : rc.out) back |= o.key == a;
+            if (back || a == dst) continue;
+            double v = run_value(r, d - 1, a);
+            if (v <= 0) continue;
+            float per = v / takes(r, a);
+            if (per > best[d][a] * 1.0001f) best[d][a] = per, pick[d][a] = r, changed = true;
+          }
+        }
+      }
+      if (!changed) {
+        for (int e = d + 1; e <= CONVERT_DEPTH; e++) best[e] = best[d], pick[e] = pick[d];
+        break;
+      }
+    }
+    }
+    double total = 1;  // the route's yield, a branch worth under 1% of it isn't shown
+    function<json(int, int, double, int, json)> step;
+    // a step of the route: qty of key k going into its recipe, with depth d left
+    function<json(int, double, int)> walk = [&](int k, double qty, int d) -> json {
+      json n = {{"key", keys[k]}, {"qty", qty}};
+      named.insert(k);
+      if (k == dst || d <= 0) return n;
+      int kk = best[d][k] >= (wild_of[k] >= 0 ? best[d][wild_of[k]] : 0) ? k : wild_of[k];
+      int r = pick[d][kk];
+      if (r < 0) return n;
+      return step(r, k, qty, d, n);
+    };
+    step = [&](int r, int k, double qty, int d, json n) -> json {
+      const Recipe &rc = recipes[r];
+      int per = max(1, takes(r, k));
+      double runs = qty / per;
+      n["recipe"] = r;
+      n["runs"] = runs;
+      json side = json::array();
+      for (auto &slot : rc.in) {
+        if (holds(slot, k) || slot.alts.empty()) continue;
+        side.push_back({keys[slot.alts[0]], slot.count * runs, slot.count == 0});
+        named.insert(slot.alts[0]);
+      }
+      n["side"] = side;
+      json next = json::array(), extra = json::array();
+      int follow = -1;
+      double most = 0;
+      for (auto &o : rc.out)
+        if (o.key != dst && (double)o.amount * o.chance * value(d - 1, o.key) > most)
+          most = (double)o.amount * o.chance * value(d - 1, o.key), follow = o.key;
+      for (auto &o : rc.out) {
+        double q = runs * o.amount * o.chance / 10000;
+        named.insert(o.key);
+        if (o.key == dst || (o.key == follow && value(d - 1, o.key) * q > 0.01 * total)) next.push_back(walk(o.key, q, d - 1));
+        else extra.push_back({keys[o.key], q});
+      }
+      n["next"] = next;
+      n["byproducts"] = extra;
+      return n;
+    };
+    // the routes, one per first recipe, best first
+    vector<pair<double, int>> firsts;
+    for (int r = 0; r < (int)recipes.size(); r++) {
+      const Recipe &rc = recipes[r];
+      if (!ok(r)) continue;
+      int per = takes(r, src);
+      bool back = false;
+      for (auto &o : rc.out) back |= o.key == src;
+      if (!per || back) continue;
+      double v = run_value(r, CONVERT_DEPTH - 1, src) / per;
+      if (v > 0) firsts.push_back({v, r});
+    }
+    sort(firsts.begin(), firsts.end(), [](auto &a, auto &b) { return a.first > b.first; });
+    json routes = json::array();
+    set<string> seen_types;
+    for (auto &[v, r] : firsts) {
+      // the best per kind of first step (a machine's dozen variants are one choice)
+      if (!seen_types.insert(types[recipes[r].type]).second) continue;
+      json n = {{"key", from}, {"qty", 1}};
+      total = v;
+      routes.push_back({{"yield", v}, {"route", step(r, src, 1, CONVERT_DEPTH, n)}});
+      if (routes.size() >= 8) break;
+    }
+    out[mine ? "yours" : "any"] = routes;
+  }
+  json jr = json::object();
+  function<void(const json &)> collect = [&](const json &n) {
+    if (n.contains("recipe")) jr[to_string(n["recipe"].get<int>())] = recipe_json(n["recipe"].get<int>(), named);
+    if (n.contains("next"))
+      for (auto &c : n["next"]) collect(c);
+  };
+  for (auto *which : {"any", "yours"})
+    for (auto &rt : out[which]) collect(rt["route"]);
+  out["recipes"] = jr;
+  json &jn = out["names"] = json::object();
+  for (int k : named) jn[keys[k]] = display(k);
+  out["icons"] = icons_json(named);
+  return out.dump();
 }
 
 string recipes_item_json(const string &key, const string &group, int force, double qty, const set<string> &banned_sigs) {

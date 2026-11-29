@@ -61,6 +61,9 @@ std::string recipes_groups_json();
 // banned: fingerprints of recipes turned off on the page, never used
 std::string recipes_item_json(const std::string &key, const std::string &group, int force = -1, double qty = 0,
                               const std::set<std::string> &banned = {});
+// the most of `to` one `from` can become, per first recipe, with any machine and with the group's
+std::string recipes_convert_json(const std::string &from, const std::string &to, const std::string &group,
+                                 const std::set<std::string> &banned = {});
 extern const char recipes_html[];
 // texture-dump's item_icons.png, empty without one
 const std::string &recipes_icons_png();

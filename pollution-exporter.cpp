@@ -1887,6 +1887,22 @@ int main(int argc, char **argv) {
       r.headers = "Cache-Control: public, max-age=31536000, immutable\r\n";
       return true;
     }
+    if (target == "/recipes/convert.json") {
+      static once_flag first;
+      call_once(first, [&] { string out; collect_containers(save, out); });
+      set<string> ban;
+      string b = param("ban");
+      for (size_t at = 0; at < b.size();) {
+        size_t end = b.find(',', at);
+        if (end == string::npos) end = b.size();
+        if (end > at) ban.insert(b.substr(at, end - at));
+        at = end + 1;
+      }
+      r.status = "200 OK";
+      r.ctype = "application/json";
+      r.body = recipes_convert_json(param("from"), param("to"), param("group"), ban);
+      return true;
+    }
     if (target == "/recipes/search.json" || target == "/recipes/item.json" || target == "/recipes/groups.json") {
       static once_flag first;
       call_once(first, [&] { string out; collect_containers(save, out); });
